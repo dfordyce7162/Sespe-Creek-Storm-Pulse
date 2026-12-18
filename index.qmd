@@ -1,0 +1,134 @@
+---
+title: "Storm Pulse Through the Sespe Creek Stream Network"
+author: "Deanna Fordyce"
+format:
+  html:
+    embed-resources: true
+---
+
+# Storm Event
+
+I analyzed the February 4–7, 2025 storm in the Sespe Creek watershed upstream of USGS streamgage 11113000. The Sespe–Westates rain gage recorded 3.06 inches (77.7 mm) of precipitation over the 68-hour event. I separated storms using at least 12 consecutive hours of observed zero rainfall. I selected the February 4–7 event because the larger February 12 storm had a two-hour gap in the discharge record.
+
+I aligned the hourly rainfall and streamgage observations by timestamp and averaged the available discharge readings within each hour. The report displays times in Pacific Standard Time, rainfall in millimeters, and discharge in cubic meters per second. These hourly records provide the shared timeline for the storm-pulse animation.
+
+```{r}
+inputs <- readRDS("data/report_inputs.rds")
+hourly <- readr::read_csv(
+  "data/event_with_effective_precipitation.csv", show_col_types = FALSE
+)
+network <- inputs$network
+storm <- inputs$storm
+raw <- inputs$discharge
+fields <- sf::st_drop_geometry(network)
+names(fields) <- tolower(names(fields))
+pst <- function(x) format(x, "%b %d, %Y %H:%M PST", tz = "Etc/GMT+8")
+```
+
+# Stream Network
+
+I used a DEM-derived synthetic stream network for the Sespe Creek watershed upstream of USGS streamgage 11113000. In ArcGIS Pro, I calculated reach lengths in meters using NAD83 / UTM Zone 11N. Each reach has a unique ID, upstream and downstream node IDs, and a Strahler stream order. I sampled the same elevation raster at both endpoints and calculated slope as the upstream elevation minus the downstream elevation, divided by reach length.
+
+I traced the network upstream from the gage outlet at node 91849 and retained only connected reaches for routing. Headwater reaches are the reaches with no other reach entering their upstream node.
+
+```{r}
+gage_row <- which(fields$to_node == 91849)
+gage_xy <- tail(sf::st_coordinates(sf::st_geometry(network[gage_row, ])), 1)
+
+plot(sf::st_geometry(network), col = "#376785",
+     lwd = 0.2 + 0.15 * fields$strahler_order,
+     main = "Sespe Creek Synthetic Stream Network")
+points(gage_xy[1, "X"], gage_xy[1, "Y"], pch = 19, col = "#BE4D36")
+legend("bottomleft", "Gage reach outlet", pch = 19, col = "#BE4D36", bty = "n")
+```
+
+*Figure 1. Synthetic stream network upstream of the Sespe Creek gage. Thicker lines indicate higher Strahler order.*
+
+# Effective Precipitation
+
+I estimated direct runoff by subtracting the discharge at storm onset as a constant baseflow and setting negative differences to zero. I divided the resulting direct runoff volume by the rainfall volume over the basin to estimate one runoff coefficient for the event. I multiplied each hourly rainfall depth by that coefficient to calculate effective precipitation, the portion of rainfall represented as direct runoff in the model.
+
+# Storm Routing and Animation
+
+I assigned each stream reach a travel time by multiplying its length by **0.00025 hours per meter**. At each junction, I added the reach’s own travel time to the longest upstream arrival time. I rounded cumulative delays to the nearest hour and used them to shift the effective rainfall signal through the network. All three panels use the same hourly timeline, so the map can be compared with observed streamflow and rainfall at each point in the storm.
+
+```{r}
+knitr::include_graphics("outputs/sespe_storm_pulse.gif")
+```
+
+# Results
+
+The rain gage recorded **77.7 mm** over the event. The results table summarizes when the rain and discharge peaked, how much water passed the gage during the response window, and how long the modeled pulse took to travel through the network.
+
+```{r}
+flow <- raw$discharge_cfs * 0.028316846592
+seconds <- diff(as.numeric(raw$datetime))
+volume <- function(x) {
+  sum((head(x, -1) + tail(x, -1)) / 2 * seconds)
+}
+direct_flow <- pmax(flow - storm$baseflow_cfs * 0.028316846592, 0)
+headwaters <- !fields$from_node %in% fields$to_node
+eff_peak <- which.max(hourly$effective_precipitation_mm)
+fmt <- function(x, digits = 2) formatC(x, digits = digits, format = "f")
+span <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x)) paste(fmt(range(x)), collapse = " to ") else "Unavailable"
+}
+
+metrics <- c(
+  "Storm start" = pst(storm$start),
+  "Rainfall end" = pst(storm$rain_end),
+  "Discharge response window end" = pst(storm$response_end),
+  "Missing rainfall hours during storm" = storm$missing_rain_hours,
+  "Longest discharge gap (min)" = storm$max_q_gap_min,
+  "Hours with fewer than 4 discharge readings" = inputs$partial_hours,
+  "Total rainfall (mm)" = fmt(sum(hourly$precip_mm)),
+  "Maximum hourly rainfall (mm)" = fmt(max(hourly$precip_mm)),
+  "Peak rainfall hour ending" = pst(storm$peak_p_time),
+  "Peak observed discharge (m³/s)" = fmt(max(flow)),
+  "Peak discharge time" = pst(storm$peak_q_time),
+  "Rainfall-to-discharge peak lag (hours)" = fmt(storm$lag_hours),
+  "Observed discharge volume (m³)" = fmt(volume(flow), 0),
+  "Estimated direct runoff volume (m³)" = fmt(volume(direct_flow), 0),
+  "Runoff coefficient" = fmt(storm$runoff_ratio, 5),
+  "Total effective precipitation (mm)" = fmt(sum(hourly$effective_precipitation_mm), 3),
+  "Maximum effective precipitation (mm)" = fmt(hourly$effective_precipitation_mm[eff_peak], 3),
+  "Peak effective precipitation hour ending" = pst(hourly$time[eff_peak]),
+  "Reaches routed / input" = paste(nrow(network), "/", inputs$input_reaches),
+  "Headwater reaches" = sum(headwaters),
+  "Gage reach ID" = fields$reach_id[gage_row],
+  "Strahler order range" = paste(range(fields$strahler_order), collapse = " to "),
+  "Reach length range (m)" = span(fields$length_m),
+  "Reach slope range (%)" = span(fields$slope_pct),
+  "Missing or nonfinite slope values" = sum(!is.finite(fields$slope_pct)),
+  "Negative slope values" = sum(fields$slope_pct < 0, na.rm = TRUE),
+  "Longest modeled travel time (hours)" = fmt(max(fields$cumulative_time_hr))
+)
+knitr::kable(data.frame(Metric = names(metrics), Value = unname(metrics)))
+```
+
+```{r}
+ticks <- seq(min(hourly$time), max(hourly$time), by = "24 hours")
+tick_labels <- format(ticks, "%b %d", tz = "Etc/GMT+8")
+
+plot(raw$datetime, flow, type = "l", lwd = 2, col = "#233E55",
+     xaxt = "n", xlab = "Date (PST)", ylab = "Discharge (m³/s)",
+     main = "Observed Discharge at USGS Streamgage 11113000")
+axis(1, at = ticks, labels = tick_labels)
+points(storm$peak_q_time, max(flow), pch = 19, col = "#BE4D36")
+plot(hourly$time, hourly$precip_mm, type = "h", lwd = 3, col = "#2786A8",
+     xaxt = "n", xlab = "Date (PST)", ylab = "Hourly rainfall (mm)",
+     main = "Hourly Rainfall at Sespe–Westates")
+axis(1, at = ticks, labels = tick_labels)
+
+```
+
+*Figure 2. Observed discharge at USGS streamgage 11113000 during the storm and its response window*
+
+*Figure 3. Hourly precipitation recorded at the Sespe–Westates rain gage.*
+
+# Assumptions and Limitations
+
+I used rainfall from one gage and a single runoff coefficient for the entire watershed. This simplifies differences in rainfall, infiltration, and soil moisture across the basin. I estimated direct runoff by assuming baseflow stayed constant throughout the event. The storm had no missing hourly rainfall values, but five hours had fewer than four discharge readings. The longest gap between discharge observations was 30 minutes, which adds uncertainty to the estimated runoff volume.
+
+I chose the travel-time coefficient to show how the storm pulse progresses downstream. The animation shows modeled pulse arrival and observed discharge at the gage. It does not estimate actual water velocity, flood depth, or discharge in individual reaches. Some DEM-derived slopes were negative or unusually steep, which may reflect local terrain or sensitivity to where the endpoints were sampled. I retained those values in the network table. The routing calculation used reach length alone.
